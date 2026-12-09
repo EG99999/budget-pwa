@@ -512,7 +512,7 @@ const CATEGORIE = ['ACQUISTI ONLINE','ALTRI REDDITI','AVANZO','CASA','CIBO','CRE
 const CADENZE = ['SECCA','MENSILE','SETTIMANALE','BISETTIMANALE','BIMENSILE','TRIMESTRALE','QUADRIMESTRALE','ANNUALE','PLURIANNUALE','GIORNALIERA'];
 const MEZZI = ['CARTA DI CREDITO','ADDEBITO CONTO','BONIFICO','ACCREDITO CONTO','CARTA DI DEBITO','CONTANTI','ALTRO TRASFERIMENTO'];
 
-const VERSIONE_APP = 34;
+const VERSIONE_APP = 35;
 // registro dell'accesso (senza dati personali): si vede sotto il pulsante quando il ritorno da Microsoft non riesce
 const DIAG = [];
 const msalConfig = {
@@ -1953,16 +1953,16 @@ async function caricaFoto(blob, nomeFile){
 // Le descrizioni sono scritte a mano: la stessa voce si riconosce anche con date, mesi, refusi e parole in più.
 // Gli investimenti restano fuori: sono spese buone, non spese da guardare
 const AN = {per:'mese', da:'', a:'', tab:'voci', cat:'', tutte:{}};
-const MESI_RE = /\b(gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre|gen|feb|mar|apr|mag|giu|lug|ago|set|ott|nov|dic)\b/g;
+const MESI_VOCE_RE = /\b(gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre|gen|feb|mar|apr|mag|giu|lug|ago|set|ott|nov|dic)\b/g;
 const PAROLE_VUOTE = new Set('da di del dello della dei degli delle con per il lo la le l i gli e ed a al allo alla ai agli alle in nel nella su sul sulla mese mensile mensili settimanale annuale abbonamento fattura rata spesa addebito pagamento acquisto'.split(' '));
 function chiaveVoce(desc){
-  let t = String(desc || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/['’`]/g, '').replace(MESI_RE, ' ').replace(/[^a-z]+/g, ' ').split(' ').filter(Boolean);
+  let t = String(desc || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/['’`]/g, '').replace(MESI_VOCE_RE, ' ').replace(/[^a-z]+/g, ' ').split(' ').filter(Boolean);
   const c = t.indexOf('con'); if (c > 0) t = t.slice(0, c); // "... con Auri": la compagnia non cambia la voce
   return [...new Set(t.filter(w => w.length > 1 && !PAROLE_VUOTE.has(w) && !(w.length >= 5 && MESI_INTERI.some(x => distanza(w, x, 1) <= 1))))].sort().join(' ');
 }
 const MESI_INTERI = ['gennaio','febbraio','marzo','aprile','maggio','giugno','luglio','agosto','settembre','ottobre','novembre','dicembre'];
 // il nome da mostrare: la descrizione più usata, senza date, mesi e segni
-const titoloVoce = d => { const t = String(d || '').replace(/-{2,}[^-]*-{2,}/g, ' ').replace(new RegExp(MESI_RE.source, 'gi'), ' ').replace(/#\d*|\b\d+\b/g, ' ').replace(/[()]/g, ' ').replace(/\s+/g, ' ').replace(/^[\s\-+,.]+|[\s\-+,.]+$/g, '').trim(); return frase(t || d); };
+const titoloVoce = d => { const t = String(d || '').replace(/-{2,}[^-]*-{2,}/g, ' ').replace(new RegExp(MESI_VOCE_RE.source, 'gi'), ' ').replace(/#\d*|\b\d+\b/g, ' ').replace(/[()]/g, ' ').replace(/\s+/g, ' ').replace(/^[\s\-+,.]+|[\s\-+,.]+$/g, '').trim(); return frase(t || d); };
 function distanza(a, b, max){
   if (Math.abs(a.length - b.length) > max) return max + 1;
   let p = Array.from({length: b.length + 1}, (_, j) => j);
