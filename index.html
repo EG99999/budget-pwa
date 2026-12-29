@@ -517,7 +517,7 @@ const mezzoDi = (r, senso) => { const m = String((r && r.mezzo) || '').toUpperCa
 // dagli estratti: Claude segna a debito ogni pagamento con carta; resta a debito solo il prelievo
 const mezzoLetto = m => m.mezzo === 'CARTA DI DEBITO' && !/preliev/i.test((m.originale||'') + ' ' + (m.descrizione||'')) ? MEZZO_BASE : m.mezzo;
 
-const VERSIONE_APP = 37;
+const VERSIONE_APP = 38;
 // registro dell'accesso (senza dati personali): si vede sotto il pulsante quando il ritorno da Microsoft non riesce
 const DIAG = [];
 const msalConfig = {
@@ -1079,7 +1079,7 @@ function cartaDaAddebitare(mov){
   return {importo: Math.round(somma(ultimo.fine, '9999-12-31') * 100) / 100, dal: ultimo.fine, il: il.toISOString().slice(0, 10)};
 }
 function schedaLiquidita(Yr, base, y){
-  if (base == null) return `<h2 class="gh">Liquidità</h2><div class="card"><p>Per sapere quanta liquidità dovresti avere serve quella del 1° gennaio.</p><p class="note" style="margin:8px 0 0">Scrivila nel foglio ANALISI CFO del file ${y}, alla riga "Liquidità iniziale anno".</p></div>`;
+  if (base == null) return `<h2 class="gh">Liquidità</h2><div class="card"><p>Per sapere quanta liquidità dovresti avere serve quella del 1° gennaio.</p><button class="btn soft" style="margin-top:16px" onclick="apriIniziale()">Imposta la liquidità iniziale</button></div>`;
   const E = entrate(Yr), U = uscite(Yr), I = investito(Yr), atteso = base + E - U, R = saldoReale();
   let confronto = '';
   if (R && isoValida(R.data) && R.data.startsWith(String(y))) {
@@ -2099,6 +2099,78 @@ function apriVoceAn(i){ const g = _an && _an.G[i]; if (g) schedaAn(g.titolo, g.R
 function apriCatAn(c){ if (_an) schedaAn(nome(c), _an.L.filter(r => r.tipologia === c).sort((a, b) => String(b.data).localeCompare(String(a.data)))); }
 function apriFissoAn(i){ const g = _an && _an.F[i]; if (g) schedaAn(g.titolo, g.R, `<p class="note" style="margin:0 8px 16px">${frase(g.cad)}, circa ${fmt(g.tip)}: ${fmt(g.anno)} l'anno. Prossimo verso il ${giornoBreve(g.prossimo)}.</p>`); }
 
+// ── LIQUIDITÀ INIZIALE (Elia 29/12): una casella sola, scritta in ANALISI CFO così vale per l'app e per Excel.
+// Il saldo di Fineco è lordo: gli acquisti con la carta escono dal conto il 10 del mese dopo. Qui si toglie la carta ancora da addebitare
+// e si torna al 1° gennaio levando i movimenti dell'anno già registrati fino alla data del saldo. La chiusura dell'anno prima è già al netto
+const euroDa = t => { let x = String(t ?? '').replace(/[\s€]/g, ''); if (!x) return NaN; x = x.includes(',') ? x.replace(/\./g, '').replace(',', '.') : /^-?\d{1,3}(\.\d{3})+$/.test(x) ? x.replace(/\./g, '') : x; return /^-?\d+(\.\d+)?$/.test(x) ? parseFloat(x) : NaN; };
+const cent2 = n => Math.round(n * 100) / 100;
+function cellaIniziale(V){
+  const i = V.findIndex(x => /liquidit.*iniziale/i.test(String(x[0]||''))); if (i < 0) return null;
+  const inC = V[i][1] !== '' && V[i][1] != null, v = inC ? V[i][1] : V[i][2];
+  return {cella: (inC ? 'C' : 'D') + (4 + i), v: typeof v === 'number' ? v : null};
+}
+// acquisti con la carta registrati nel file e non ancora tolti dal conto alla data d: è una stima, dipende dal mezzo scritto nelle voci
+function cartaSospesa(righe, d){
+  const [a, m, g] = d.split('-').map(Number), da = isoDi(new Date(a, g >= 10 ? m - 1 : m - 2, 1, 12));
+  return Math.max(0, cent2(-righe.filter(r => r.data && r.data >= da && r.data <= d && /^CARTA DI (CREDITO|DEBITO)$/i.test(String(r.mezzo||'').trim())).reduce((s, r) => s + r.valore, 0)));
+}
+async function chiusuraAnno(y){
+  const X = await righeAnno(y).catch(() => null); if (!X) return {righe:[], v:null};
+  const d = await graph('GET', `/me/drive/items/${X.id}/workbook/worksheets('${encodeURIComponent('ANALISI CFO')}')/range(address='B4:G51')`).catch(() => null), c = d && cellaIniziale(d.values);
+  return {righe: X.righe, v: c && c.v != null && X.righe.length ? cent2(c.v + X.righe.reduce((s, r) => s + r.valore, 0)) : null};
+}
+let LI = null;
+async function apriIniziale(){
+  const y = annoFile();
+  openSheet(`<div class="grab"></div><div class="sheet-head"><button class="link" onclick="closeSheet()">Annulla</button><h2>Liquidità iniziale</h2><span></span></div><div class="sheet-scroll"><div class="loading"><span class="spinner"></span>Leggo il ${y-1}</div></div>`);
+  try {
+    const [rows, , P] = await Promise.all([getTransazioni(), getCfo(), chiusuraAnno(y-1)]), c = cellaIniziale(cfoCache);
+    if (!c) { closeSheet(); toast('Non trovo la riga "Liquidità iniziale" nel foglio ANALISI CFO'); return; }
+    const S1 = [y, y-1].map(a => { try { return JSON.parse(localStorage.getItem('saldoReale_' + a) || 'null'); } catch(e) { return null; } }).filter(x => x && isoValida(x.data)).sort((a, b) => a.data < b.data ? 1 : -1)[0] || null;
+    LI = {y, c, prima: P, righe: [...P.righe, ...rows.filter(r => String(r.data||'').startsWith(y))], modo: P.v != null ? 'prima' : 'fineco',
+      saldo: S1 ? virgola(S1.valore) : '', data: S1 ? S1.data : oggiIso(), contanti: S1 && S1.contanti ? virgola(S1.contanti) : '', cartaVera: S1 && S1.carta ? S1.carta.importo : null, dataVera: S1 && S1.data, carta: null, mano: c.v != null ? virgola(c.v) : ''};
+    drawIniziale();
+  } catch(e) { closeSheet(); toast('Non riesco a leggere i dati: ' + String(e.message).slice(0, 120)); }
+}
+const cartaLI = () => LI.carta != null ? euroDa(LI.carta) : LI.cartaVera != null && LI.data === LI.dataVera ? LI.cartaVera : isoValida(LI.data) ? cartaSospesa(LI.righe, LI.data) : NaN;
+function valoreIniziale(){
+  if (LI.modo === 'prima') return LI.prima.v;
+  if (LI.modo === 'mano') { const v = euroDa(LI.mano); return isNaN(v) ? null : cent2(v); }
+  const v = euroDa(LI.saldo), c = LI.carta === '' ? 0 : cartaLI(), t = String(LI.contanti).trim() ? euroDa(LI.contanti) : 0;
+  if (isNaN(v) || isNaN(c) || isNaN(t) || !isoValida(LI.data)) return null;
+  const g1 = LI.y + '-01-01', som = L => L.reduce((s, r) => s + r.valore, 0);
+  return cent2(v - c + t - som(LI.righe.filter(r => r.data && r.data >= g1 && r.data <= LI.data)) + som(LI.righe.filter(r => r.data && r.data < g1 && r.data > LI.data)));
+}
+function setModoLI(v){ LI.modo = v; drawIniziale(); }
+function campoLI(k, el){ LI[k] = el.value; if (k === 'data') { LI.carta = null; const c = $('#liCarta'), v = cartaLI(); if (c) c.value = isNaN(v) ? '' : virgola(v); } esitoLI(); }
+function esitoLI(){
+  const v = valoreIniziale(), b = $('#liSalva'), e = $('#liEsito'); if (!e) return;
+  b.disabled = v == null; b.textContent = v == null ? 'Salva' : `Salva ${meno(v)}`;
+  const diff = LI.modo === 'fineco' && v != null && LI.prima.v != null ? cent2(v - LI.prima.v) : null;
+  e.innerHTML = v == null ? '<p class="muted">Scrivi il saldo e la data.</p>' : `<p class="lead">Il 1° gennaio ${LI.y} avevi <b>${meno(v)}</b></p>${diff != null ? `<p class="muted" style="margin-top:8px">Il file del ${LI.y-1} chiude con ${meno(LI.prima.v)}: ${Math.abs(diff) < 50 ? 'torna' : `<span class="warn">differenza di ${fmt(Math.abs(diff))}</span>, controlla la carta o le voci mancanti`}.</p>` : ''}`;
+}
+function drawIniziale(){
+  const P = LI.prima, y = LI.y, c = cartaLI(), campo = (t, k, extra) => `<label class="row"><span>${t}</span><input class="field" oninput="campoLI('${k}',this)" ${extra}></label>`;
+  const corpo = LI.modo === 'prima' ? (P.v != null ? `<p class="note">È la chiusura del file ${y-1}, già al netto degli acquisti con la carta.${annoReale() < y ? ` <b class="warn">Il ${y-1} non è ancora finito: rifallo il 1° gennaio.</b>` : ''}</p>` : '')
+    : LI.modo === 'mano' ? `<div class="list plain">${campo('Avevi', 'mano', `inputmode="decimal" placeholder="0,00" value="${esc(LI.mano)}"`)}</div><p class="note">Scrivi la cifra già al netto della carta di credito.</p>`
+    : `<div class="list plain">${campo('Saldo su Fineco', 'saldo', `inputmode="decimal" placeholder="0,00" value="${esc(LI.saldo)}"`)}${campo('Alla data', 'data', `type="date" value="${esc(LI.data)}"`)}${campo('Carta da addebitare', 'carta', `id="liCarta" inputmode="decimal" placeholder="0,00" value="${esc(LI.carta != null ? LI.carta : isNaN(c) ? '' : virgola(c))}"`)}${campo('Contanti in tasca', 'contanti', `inputmode="decimal" placeholder="facoltativo" value="${esc(LI.contanti)}"`)}</div>
+      <p class="note">Scrivi il saldo come lo vedi: tolgo io la carta e i movimenti dell'anno fino a quella data. ${LI.cartaVera != null && LI.data === LI.dataVera ? 'La carta viene dall\'ultimo estratto Fineco.' : 'La carta è una stima dalle voci del file: se Fineco dice un\'altra cifra, correggila.'}</p>`;
+  $('#sheet').innerHTML = `<div class="grab"></div><div class="sheet-head"><button class="link" onclick="closeSheet()">Annulla</button><h2>Liquidità iniziale</h2><span></span></div>
+  <div class="sheet-scroll">${seg([...(P.v != null ? [['prima', 'Dal ' + (y-1)]] : []), ['fineco','Da Fineco'], ['mano','A mano']], LI.modo, 'setModoLI')}${corpo}
+  <div class="card" id="liEsito" style="margin-top:16px"></div></div>
+  <div class="sheet-foot"><button class="btn" id="liSalva" onclick="salvaIniziale()">Salva</button></div>`;
+  esitoLI();
+}
+async function salvaIniziale(){
+  const v = valoreIniziale(), b = $('#liSalva'); if (v == null) return;
+  if (annoFile() !== LI.y) { closeSheet(); toast('Hai cambiato anno: riapri la casella'); return; }
+  b.disabled = true; b.textContent = 'Salvataggio…';
+  try {
+    await apiPatch(`/me/drive/items/${getConfig().fileId}/workbook/worksheets('${encodeURIComponent('ANALISI CFO')}')/range(address='${LI.c.cella}')`, {values:[[v]]});
+    cfoCache = null; closeSheet(); toast(`Liquidità iniziale ${LI.y}: ${meno(v)}`); render();
+  } catch(e) { b.disabled = false; b.textContent = 'Riprova'; toast('Non salvata: ' + String(e.message).slice(0, 140)); }
+}
+
 // ── LIQUIDITÀ MINIMA E QUANTO SI PUÒ INVESTIRE (Elia 29/12): quello che supera la liquidità minima è investibile.
 // Minima = mesi da coprire × spesa media di un mese, sugli ultimi 12 mesi chiusi: senza investimenti e tolti i rimborsi
 // (un'entrata in una categoria di spesa, come la quota dell'affitto, abbassa quella spesa). Così cambia una volta al mese, non ogni giorno.
@@ -2148,7 +2220,7 @@ async function contoInvestire(){
 function schedaInvestire(C){
   if (!C) return '';
   const tit = '<h2 class="gh">Quanto puoi investire</h2>', cambia = `<button class="btn soft" style="margin-top:16px" onclick="go('impostazioni','push')">Cambia la liquidità minima</button>`;
-  if (C.liq == null) return tit + `<div class="card"><p>Serve la liquidità del 1° gennaio.</p><p class="note" style="margin:8px 0 0">Scrivila nel foglio ANALISI CFO del file ${C.y}, alla riga "Liquidità iniziale anno".</p></div>`;
+  if (C.liq == null) return tit + `<div class="card"><p>Serve la liquidità del 1° gennaio.</p><button class="btn soft" style="margin-top:16px" onclick="apriIniziale()">Imposta la liquidità iniziale</button></div>`;
   if (C.minima == null) return tit + `<div class="card"><p>Per calcolare la liquidità minima serve almeno un mese chiuso. Intanto puoi scrivere una cifra fissa.</p>${cambia}</div>`;
   const mx = Math.max(C.liq, C.minima, 1);
   return tit + `<section class="card hero" aria-label="Quanto puoi investire">
@@ -3833,11 +3905,12 @@ async function salvaBolletta(){
 
 // ── IMPOSTAZIONI ──────────────────────────────────────────────
 async function vImpost(){
-  const cfg = getConfig() || {}, acc = msalInstance.getActiveAccount(), inv = await contoInvestire().catch(() => null);
+  const cfg = getConfig() || {}, acc = msalInstance.getActiveAccount(), [inv, cfoI] = await Promise.all([contoInvestire().catch(() => null), getCfo().catch(() => null)]), ini = cfoI && cfoCache ? cellaIniziale(cfoCache) : null;
   return `<h1 class="lt">Impostazioni</h1>
   <h2 class="gh" style="margin-top:0">Aspetto</h2>
   ${seg([['auto','Automatico'],['light','Chiaro'],['dark','Scuro']], S.theme, 'setTheme')}
   ${elencoAnni().length > 1 ? `<h2 class="gh">Anno</h2>${seg(elencoAnni().map(y => [y, y]), String(annoFile()), 'cambiaAnno')}<p class="note" style="margin:0 8px 16px">Ogni anno ha il suo file Excel: scegli quale guardare in tutta l'app.</p>` : ''}
+  ${ini ? `<h2 class="gh">Liquidità iniziale</h2><div class="list plain"><button class="row" onclick="apriIniziale()"><span class="row-main">Al 1° gennaio ${annoFile()}</span><span class="row-val">${ini.v != null ? meno(ini.v) : 'Da impostare'}</span>${chev()}</button></div><p class="note">Puoi partire dal saldo di Fineco: tolgo io la carta non ancora addebitata.</p>` : ''}
   ${impostaMinima(inv)}
   <h2 class="gh">File Excel</h2>
   <div class="list plain">
