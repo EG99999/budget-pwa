@@ -511,8 +511,13 @@ const MESI_IT = ['GENNAIO','FEBBRAIO','MARZO','APRILE','MAGGIO','GIUGNO',
 const CATEGORIE = ['ACQUISTI ONLINE','ALTRI REDDITI','AVANZO','CASA','CIBO','CREDITO','DEBITO','HOBBY/COLLEZIONISMO','INVESTIMENTI','LAVORO','MEDICALE','PRELIEVO CONTANTI','PROGETTI','REGALI','RISTORANTI','SPORT','SPESA VARIA','STIPENDIO','SVAGHI','TELEFONIA','TRASPORTI PRIVATI','TRASPORTI PUBBLICI','VENDITA','VIAGGI','VINCITA'];
 const CADENZE = ['SECCA','MENSILE','SETTIMANALE','BISETTIMANALE','BIMENSILE','TRIMESTRALE','QUADRIMESTRALE','ANNUALE','PLURIANNUALE','GIORNALIERA'];
 const MEZZI = ['CARTA DI CREDITO','ADDEBITO CONTO','BONIFICO','ACCREDITO CONTO','CARTA DI DEBITO','CONTANTI','ALTRO TRASFERIMENTO'];
+// si paga con la carta di credito: è la base delle uscite. Una voce vecchia segnata a debito o "accredito" non si ripete sulle nuove
+const MEZZO_BASE = 'CARTA DI CREDITO';
+const mezzoDi = (r, senso) => { const m = String((r && r.mezzo) || '').toUpperCase(); return senso === 'ENTRATA' ? (m || 'ACCREDITO CONTO') : (!m || m === 'CARTA DI DEBITO' || m === 'ACCREDITO CONTO') ? MEZZO_BASE : m; };
+// dagli estratti: Claude segna a debito ogni pagamento con carta; resta a debito solo il prelievo
+const mezzoLetto = m => m.mezzo === 'CARTA DI DEBITO' && !/preliev/i.test((m.originale||'') + ' ' + (m.descrizione||'')) ? MEZZO_BASE : m.mezzo;
 
-const VERSIONE_APP = 35;
+const VERSIONE_APP = 36;
 // registro dell'accesso (senza dati personali): si vede sotto il pulsante quando il ritorno da Microsoft non riesce
 const DIAG = [];
 const msalConfig = {
@@ -2255,7 +2260,7 @@ function movimentiDaTabella(R){
       // nome provvisorio, finché Claude non lo pulisce: senza numeri di carta, sigle SEPA e coda tecnica
       const breve = testo.replace(/\b(multifunzione|contactless|chip|pagamento|pos|sepa direct debit)\b/gi, '').replace(/(\d{4}\s*)?(\*{2,}\s*)+\d{4}/g, '')
         .split(/\b(addebito sdd|fattura|mand|iban|trn|data inserimento|canale|causale)\b/i)[0].replace(/\s+/g, ' ').trim();
-      mov.push({ data: isoValida(va) && va < op ? va : op, importo: Math.round(imp*100)/100, descrizione: breve.slice(0, 60) || 'Movimento', originale: testo.slice(0, 240), mezzo:'CARTA DI DEBITO', tipo:'normale', categoria:'', banca: iBanca >= 0 ? String(r[iBanca] ?? '') : '' });
+      mov.push({ data: isoValida(va) && va < op ? va : op, importo: Math.round(imp*100)/100, descrizione: breve.slice(0, 60) || 'Movimento', originale: testo.slice(0, 240), mezzo:MEZZO_BASE, tipo:'normale', categoria:'', banca: iBanca >= 0 ? String(r[iBanca] ?? '') : '' });
     }
     if (mov.length) {
       const testa = R.slice(0, h).flat().map(v => String(v ?? '')).join(' '), sf = testa.match(/saldo finale:?\s*(-?[\d.]+,\d{2})/i);
@@ -2288,7 +2293,7 @@ async function leggiEstratto(scelti){
       const corpo = foto.length ? {tipo:'immagini', dati: await Promise.all((await Promise.all(foto.map(comprimi))).flatMap(f => f.pezzi).slice(0, 20).map(aBase64))}
         : pdf ? {tipo:'pdf', dati: await aBase64(file)} : {tipo:'testo', dati: await testoDaFile(file)};
       const j = await leggiConClaude('/estratto', {...corpo, categorie: tutteCat(rows), esempi});
-      mov = (j.movimenti||[]).filter(m => isoValida(m.data) && m.importo).map(m => ({...m, pronto:true}));
+      mov = (j.movimenti||[]).filter(m => isoValida(m.data) && m.importo).map(m => ({...m, mezzo:mezzoLetto(m), pronto:true}));
       conto = j.conto; costo = j.costo || 0;
     }
     if (!mov.length) throw new Error('nel file non ho trovato movimenti');
@@ -2301,7 +2306,7 @@ async function leggiEstratto(scelti){
       try {
         const j = await leggiConClaude('/categorizza', { voci: parte.map(m => `${m.data} | ${nf.format(m.importo)} | ${m.originale} | ${m.banca || '-'}`), categorie: tutteCat(rows), esempi });
         costo += j.costo || 0;
-        (j.voci||[]).forEach(v => { const m = parte[v.n - 1]; if (m) Object.assign(m, {descrizione:v.descrizione || m.descrizione, cat:v.categoria, mezzo:v.mezzo, tipo:v.tipo, sel: v.tipo === 'normale' && !m.annulla && !m.dentro, pronto:true}); });
+        (j.voci||[]).forEach(v => { const m = parte[v.n - 1]; if (m) Object.assign(m, {descrizione:v.descrizione || m.descrizione, cat:v.categoria, mezzo:mezzoLetto({...m, mezzo:v.mezzo}), tipo:v.tipo, sel: v.tipo === 'normale' && !m.annulla && !m.dentro, pronto:true}); });
       } catch(e) { ES.avviso = 'Nomi e categorie non proposti (' + e.message + '): scegli tu la categoria.'; }
     }
     ES = { fase:'risultato', tipo:ES.tipo, nome:nomeFile, conto, costo, avviso:ES.avviso, r, aperti:{} };
@@ -2430,7 +2435,7 @@ async function aggiungiMancanti(){
 }
 async function correggiImporto(i){
   const x = ES.r.diversi[i], r = x.r, cfg = getConfig();
-  const v = [r.senso || (x.m.importo < 0 ? 'USCITA' : 'ENTRATA'), r.tipologia, x.m.importo, r.cadenza, r.descrizione, r.metodo, r.mezzo, r.data, r.mese || MESI_IT[+r.data.slice(5,7) - 1]];
+  const v = [r.senso || (x.m.importo < 0 ? 'USCITA' : 'ENTRATA'), r.tipologia, x.m.importo, r.cadenza, r.descrizione, r.metodo, r.mezzo, r.data, MESI_IT[+r.data.slice(5,7) - 1]];
   cambiaMovimento(r._index, v); r.valore = x.m.importo; x.m.corretto = true; toast('Importo corretto');
   render();
 }
@@ -2580,7 +2585,7 @@ function rigaDaScontrino(x){
   const d = x.d, cat = x.cat, contanti = d.pagamento === 'contanti';
   const ult = [...(cachedRows||[])].reverse().find(r => r.tipologia === cat && r.valore < 0);
   const met = contanti ? 'CONTANTI' : (ult && ult.metodo && ult.metodo !== 'CONTANTI' ? ult.metodo : 'ELETTRONICO');
-  const mez = contanti ? 'CONTANTI' : (ult && ult.mezzo && ult.mezzo !== 'CONTANTI' ? ult.mezzo : 'CARTA DI DEBITO');
+  const mez = contanti ? 'CONTANTI' : MEZZO_BASE;
   return ['USCITA', cat, -Math.abs(d.pagato > 0 ? d.pagato : d.totale), (ult && ult.cadenza) || 'SECCA', ((cat === 'CIBO' ? 'SPESA ' : '') + String(d.negozio||'')).toUpperCase(), met, mez, d.data, MESI_IT[+d.data.slice(5,7) - 1]];
 }
 async function salvaScontrino(x){
@@ -2932,7 +2937,7 @@ async function applicaGruppo(i){
     for (const v of g.voci) for (const r of v.righe) {
       const desc = g.rinomina && baseNome(r.descrizione) !== baseNome(g.nome) ? nuovoNome(r.descrizione, g.nome, protette) : r.descrizione;
       if (r.tipologia === g.categoria && desc === r.descrizione) continue;
-      accoda({tipo:'patch', fid:cfg.fileId, tab:cfg.tableName, i:r._index, v:[r.senso, g.categoria, r.valore, r.cadenza, desc, r.metodo, r.mezzo, r.data, r.mese || MESI_IT[+String(r.data).slice(5,7) - 1]]});
+      accoda({tipo:'patch', fid:cfg.fileId, tab:cfg.tableName, i:r._index, v:[r.senso, g.categoria, r.valore, r.cadenza, desc, r.metodo, r.mezzo, r.data, MESI_IT[+String(r.data).slice(5,7) - 1]]});
       // la stessa riga anche nella copia in memoria, se è un oggetto diverso
       const c = (cachedRows || []).find(x => x._index === r._index); if (c) { c.tipologia = g.categoria; c.descrizione = desc; }
       r.tipologia = g.categoria; r.descrizione = desc; n++;
@@ -3886,8 +3891,8 @@ async function openAdd(idx, mode){
   let rows = cachedRows;
   if (!rows) { try { rows = await getTransazioni(); } catch(e) { rows = []; } }
   const r = idx!=null ? trovaRiga(idx) : null;
-  A = {s:'USCITA', amt:'', cat:'', desc:'', date:oggiIso(), cad:'SECCA', met:'ELETTRONICO', mezzo:'CARTA DI DEBITO', open:false, all:false, edit:null, cerca:false, q:'', busy:false};
-  if (r) Object.assign(A, {s:String(r.senso||(r.valore<0?'USCITA':'ENTRATA')).toUpperCase(), amt:strImporto(r.valore), cat:r.tipologia||'', desc:r.descrizione||'', cad:r.cadenza||'SECCA', met:r.metodo||'ELETTRONICO', mezzo:r.mezzo||'CARTA DI DEBITO', date: mode==='modifica'?(r.data||oggiIso()):oggiIso(), edit: mode==='modifica'?r._index:null});
+  A = {s:'USCITA', amt:'', cat:'', desc:'', date:oggiIso(), cad:'SECCA', met:'ELETTRONICO', mezzo:MEZZO_BASE, open:false, all:false, edit:null, cerca:false, q:'', busy:false};
+  if (r) Object.assign(A, {s:String(r.senso||(r.valore<0?'USCITA':'ENTRATA')).toUpperCase(), amt:strImporto(r.valore), cat:r.tipologia||'', desc:r.descrizione||'', cad:r.cadenza||'SECCA', met:r.metodo||'ELETTRONICO', mezzo: mode==='modifica' && r.mezzo ? r.mezzo : mezzoDi(r, r.valore<0?'USCITA':'ENTRATA'), date: mode==='modifica'?(r.data||oggiIso()):oggiIso(), edit: mode==='modifica'?r._index:null});
   openSheet(''); drawAdd();
 }
 function drawAdd(){
@@ -3931,7 +3936,7 @@ function drawAdd(){
       <label class="row"><span>Metodo</span><select class="field" onchange="A.met=this.value;drawAdd()">${['ELETTRONICO','CONTANTI'].map(x=>`<option value="${x}" ${A.met===x?'selected':''}>${frase(x)}</option>`).join('')}</select></label>
       <label class="row"><span>Mezzo</span><select class="field" onchange="A.mezzo=this.value;drawAdd()">${MEZZI.map(x=>`<option value="${x}" ${A.mezzo===x?'selected':''}>${frase(x)}</option>`).join('')}</select></label>`:''}
     </div>
-    ${A.cat&&A.edit==null&&A.auto?`<p class="note">Cadenza, metodo e mezzo sono quelli dell'ultima voce di ${esc(nome(A.cat).toLowerCase())}.</p>`:''}`;
+    ${A.cat&&A.edit==null&&A.auto?`<p class="note">Cadenza e mezzo sono proposti in base alle voci di ${esc(nome(A.cat).toLowerCase())}.</p>`:''}`;
   }
   $('#sheet').innerHTML = `<div class="grab"></div>
   <div class="sheet-head"><button class="link" onclick="${A.cerca?'A.cerca=false;drawAdd()':'closeSheet()'}">${A.cerca?'Indietro':'Annulla'}</button><h2>${A.cerca?'Cerca nello storico':A.edit!=null?'Modifica voce':'Nuova voce'}</h2><span></span></div>
@@ -3944,19 +3949,20 @@ function drawAdd(){
   if (fuoco) { const el = $('#sheet [data-f="'+CSS.escape(fuoco)+'"]'); if (el) el.focus(); }
 }
 function drawCerca(){ const keep = A.q; drawAdd(); const e=document.getElementById('cercaIn'); if(e){ e.focus(); e.setSelectionRange(keep.length,keep.length); } }
-function setSenso(s){ if (A.s!==s) { A.s=s; A.cat=''; A.auto=false; } drawAdd(); }
+function setSenso(s){ if (A.s!==s) { A.s=s; A.cat=''; A.auto=false; if (A.edit==null) A.mezzo = mezzoDi(null, s); } drawAdd(); }
 function setCat(c, ev){
   A.cat = c; A.auto = false;
   if (A.edit==null) {
-    const last = (cachedRows||[]).filter(r=>r.tipologia===c).sort((a,b)=>String(b.data).localeCompare(String(a.data)))[0];
-    if (last) { A.cad = last.cadenza||A.cad; A.met = last.metodo||A.met; A.mezzo = last.mezzo||A.mezzo; A.auto = true; }
+    const last = (cachedRows||[]).filter(r=>r.tipologia===c && (r.valore<0)===(A.s==='USCITA') && r.mezzo!=='CONTANTI' && r.metodo!=='CONTANTI').sort((a,b)=>String(b.data).localeCompare(String(a.data)))[0];
+    A.met = 'ELETTRONICO'; A.mezzo = mezzoDi(last, A.s);
+    if (last) { A.cad = last.cadenza||A.cad; A.met = last.metodo||A.met; A.auto = true; }
   }
   drawAdd();
   if (ev && ev.detail===0) { const d = $('#sheet .input'); if (d) d.focus(); } // scelta da tastiera: si passa alla descrizione
 }
 function fillFrom(idx){
   const r = trovaRiga(idx); if (!r) return;
-  Object.assign(A, {s:String(r.senso||(r.valore<0?'USCITA':'ENTRATA')).toUpperCase(), cat:r.tipologia||'', desc:r.descrizione||'', amt:strImporto(r.valore), cad:r.cadenza||'SECCA', met:r.metodo||'ELETTRONICO', mezzo:r.mezzo||'CARTA DI DEBITO', cerca:false, auto:false});
+  Object.assign(A, {s:String(r.senso||(r.valore<0?'USCITA':'ENTRATA')).toUpperCase(), cat:r.tipologia||'', desc:r.descrizione||'', amt:strImporto(r.valore), cad:r.cadenza||'SECCA', met:r.metodo||'ELETTRONICO', mezzo:mezzoDi(r, r.valore<0?'USCITA':'ENTRATA'), cerca:false, auto:false});
   drawAdd();
 }
 // voci già registrate che somigliano a quella che si sta scrivendo: si riusano nome e categoria invece di inventarne di nuovi
@@ -3990,7 +3996,7 @@ function similiHtml(){
 function aggiornaSimili(){ const el = $('#simili'); if (el) el.innerHTML = similiHtml(); }
 function usaSimile(idx){
   const r = trovaRiga(idx); if (!r) return;
-  Object.assign(A, {cat:r.tipologia||'', desc:r.descrizione||'', cad:r.cadenza||A.cad, met:r.metodo||A.met, mezzo:r.mezzo||A.mezzo, auto:false});
+  Object.assign(A, {cat:r.tipologia||'', desc:r.descrizione||'', cad:r.cadenza||A.cad, met:r.metodo||A.met, mezzo:mezzoDi(r, A.s), auto:false});
   if (!A.amt) A.amt = strImporto(r.valore);
   drawAdd();
 }
