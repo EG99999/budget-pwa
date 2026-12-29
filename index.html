@@ -517,7 +517,7 @@ const mezzoDi = (r, senso) => { const m = String((r && r.mezzo) || '').toUpperCa
 // dagli estratti: Claude segna a debito ogni pagamento con carta; resta a debito solo il prelievo
 const mezzoLetto = m => m.mezzo === 'CARTA DI DEBITO' && !/preliev/i.test((m.originale||'') + ' ' + (m.descrizione||'')) ? MEZZO_BASE : m.mezzo;
 
-const VERSIONE_APP = 36;
+const VERSIONE_APP = 37;
 // registro dell'accesso (senza dati personali): si vede sotto il pulsante quando il ritorno da Microsoft non riesce
 const DIAG = [];
 const msalConfig = {
@@ -783,7 +783,7 @@ async function getTransazioni() {
   return cachedRows;
 }
 function invalidateCache() { cachedRows=null; cacheTime=0; }
-function invalidaTutto() { invalidateCache(); _patr=null; budgetCache=null; casaCache=null; cfoCache=null; serviziCache=null; scontriniCache=null; articoliCache=null; _anniCache=null; _righeAnni={}; bolletteCache=null; }
+function invalidaTutto() { invalidateCache(); _patr=null; _minima=null; budgetCache=null; casaCache=null; cfoCache=null; serviziCache=null; scontriniCache=null; articoliCache=null; _anniCache=null; _righeAnni={}; bolletteCache=null; }
 
 async function getBudget() {
   if (!budgetCache) { const d = await readRange('BUDGET MASTER','B4:R32'); budgetCache = d.values; }
@@ -1139,7 +1139,7 @@ function chiediPiano(perdita){
 }
 async function vOggi(){
   const rows = await getTransazioni();
-  const [rb, rc, ra, rp] = await Promise.allSettled([getBudget(), getCfo(), getAbbonamenti(), getPatrimonio()]);
+  const [rb, rc, ra, rp, ri] = await Promise.allSettled([getBudget(), getCfo(), getAbbonamenti(), getPatrimonio(), contoInvestire()]);
   const bud = rb.status==='fulfilled' ? rb.value : null, cfo = rc.status==='fulfilled' ? rc.value : null, abb = ra.status==='fulfilled' ? ra.value : null, patr = rp.status==='fulfilled' ? rp.value : null;
   const t = oggiApp(), y = t.getFullYear(), m = t.getMonth(), gg = t.getDate(), dim = new Date(y,m+1,0).getDate(), f = gg/dim, fa = (m+f)/12;
 
@@ -1225,6 +1225,7 @@ async function vOggi(){
   return `<p class="date-line">${giornoLungo(isoDi(t))}</p><h1 class="lt">Il tuo ${y}</h1>
   <div class="cols"><div>
     ${heroAnno}
+    ${ri.status==='fulfilled' ? schedaInvestire(ri.value) : ''}
     ${schedaLiquidita(Yr, base, y)}
     ${schedaPatrimonio(patr)}
     ${cosaFare}
@@ -2098,6 +2099,86 @@ function apriVoceAn(i){ const g = _an && _an.G[i]; if (g) schedaAn(g.titolo, g.R
 function apriCatAn(c){ if (_an) schedaAn(nome(c), _an.L.filter(r => r.tipologia === c).sort((a, b) => String(b.data).localeCompare(String(a.data)))); }
 function apriFissoAn(i){ const g = _an && _an.F[i]; if (g) schedaAn(g.titolo, g.R, `<p class="note" style="margin:0 8px 16px">${frase(g.cad)}, circa ${fmt(g.tip)}: ${fmt(g.anno)} l'anno. Prossimo verso il ${giornoBreve(g.prossimo)}.</p>`); }
 
+// ── LIQUIDITÀ MINIMA E QUANTO SI PUÒ INVESTIRE (Elia 29/12): quello che supera la liquidità minima è investibile.
+// Minima = mesi da coprire × spesa media di un mese, sugli ultimi 12 mesi chiusi: senza investimenti e tolti i rimborsi
+// (un'entrata in una categoria di spesa, come la quota dell'affitto, abbassa quella spesa). Così cambia una volta al mese, non ogni giorno.
+// I mesi e l'eventuale cifra fissa stanno in Patrimonio/liquidita-minima.json, uguali su telefono e computer
+const ENTRATE_VERE = new Set(['STIPENDIO','ALTRI REDDITI','CREDITO','REGALI','AVANZO','LAVORO','VINCITA','VENDITA']);
+const entrataVera = r => r.valore > 0 && ENTRATE_VERE.has(String(r.tipologia||'').trim().toUpperCase());
+function speseNette(L){ const o = {}; L.forEach(r => { if (!investimento(r) && !entrataVera(r)) { const c = r.tipologia || 'ALTRO'; o[c] = (o[c]||0) - r.valore; } }); return o; }
+async function mediaSpese(rows, y, m){
+  const p2 = n => String(n).padStart(2, '0'), inizioMese = `${y}-${p2(m+1)}-01`, unAnnoFa = `${y-1}-${p2(m+1)}-01`, K = 'spesePrima_' + unAnnoFa;
+  let prima = null;
+  try { const x = JSON.parse(localStorage.getItem(K) || 'null'); if (x && Date.now() - x.t < 7*864e5) prima = x.o; } catch(e) {}
+  if (!prima) {
+    const X = await righeAnno(y-1).catch(() => null), L = X ? X.righe.filter(r => r.data && r.data >= unAnnoFa && r.data < y + '-01-01') : [];
+    if (L.length) { prima = speseNette(L); try { localStorage.setItem(K, JSON.stringify({t:Date.now(), o:prima})); } catch(e) {} }
+  }
+  const o = speseNette(rows.filter(r => r.data && r.data >= y + '-01-01' && r.data < inizioMese)), n = prima ? 12 : m;
+  if (!n) return null;
+  if (prima) for (const [c, v] of Object.entries(prima)) o[c] = (o[c]||0) + v;
+  return {n, v: Object.values(o).reduce((s, v) => s + Math.max(0, v), 0) / n};
+}
+let _minima = null, _minimaScrive = Promise.resolve();
+async function leggiMinima(){
+  if (_minima) return _minima;
+  try { _minima = await leggiPatr('liquidita-minima.json') || {}; }
+  catch(e) { try { return JSON.parse(localStorage.getItem('liquiditaMinima') || '{}'); } catch(e2) { return {}; } }
+  return _minima;
+}
+async function contoInvestire(){
+  if (annoFile() > oggiApp().getFullYear()) return null; // anno non ancora cominciato: niente da contare
+  const [rows, cfo, imp] = await Promise.all([getTransazioni(), getCfo(), leggiMinima()]), bud = await getBudget().catch(() => null);
+  const t = oggiApp(), y = t.getFullYear(), m = t.getMonth(), f = t.getDate() / new Date(y, m+1, 0).getDate();
+  const par = re => { const p = cfo.params.find(p => re.test(p.l)); return p && typeof p.v === 'number' ? p.v : null; };
+  const base = par(/liquidit.*iniziale/i), Yr = rows.filter(r => String(r.data||'').startsWith(y)), media = await mediaSpese(rows, y, m);
+  const mesi = imp.mesi || par(/fondo.*emergenza/i) || 3, fisso = imp.modo === 'fisso' && imp.fisso >= 0;
+  const minima = fisso ? imp.fisso : media ? Math.round(mesi * media.v / 100) * 100 : null;
+  const C = {y, base, media, mesi, fisso, minima, liq: base == null ? null : Math.round(base + entrate(Yr) - uscite(Yr)), investiti: investito(Yr), stima: null};
+  C.puoi = C.liq == null || minima == null ? null : C.liq - minima;
+  // a fine anno: spese al ritmo medio, entrate ancora da ricevere secondo il budget
+  const resto = 12 - (m + f), tE = bud && bud.tot['TOT ENTRATE'];
+  if (C.puoi != null && media && tE && resto > 0.01) {
+    let E = Math.max(0, (parseFloat(tE[m+1])||0) - rows.filter(r => sameYM(r.data, y, m) && entrataVera(r)).reduce((s, r) => s + r.valore, 0));
+    for (let i = m + 1; i < 12; i++) E += parseFloat(tE[i+1]) || 0;
+    C.stima = Math.round(C.puoi + E - media.v * resto);
+  }
+  return C;
+}
+function schedaInvestire(C){
+  if (!C) return '';
+  const tit = '<h2 class="gh">Quanto puoi investire</h2>', cambia = `<button class="btn soft" style="margin-top:16px" onclick="go('impostazioni','push')">Cambia la liquidità minima</button>`;
+  if (C.liq == null) return tit + `<div class="card"><p>Serve la liquidità del 1° gennaio.</p><p class="note" style="margin:8px 0 0">Scrivila nel foglio ANALISI CFO del file ${C.y}, alla riga "Liquidità iniziale anno".</p></div>`;
+  if (C.minima == null) return tit + `<div class="card"><p>Per calcolare la liquidità minima serve almeno un mese chiuso. Intanto puoi scrivere una cifra fissa.</p>${cambia}</div>`;
+  const mx = Math.max(C.liq, C.minima, 1);
+  return tit + `<section class="card hero" aria-label="Quanto puoi investire">
+    <p class="lead">${C.puoi > 0 ? `Puoi investire <b class="num pos">${eur0(C.puoi)}</b>.` : C.puoi < 0 ? `Per ora niente da investire: mancano <b class="num warn">${eur0(-C.puoi)}</b> alla liquidità minima.` : 'Sei esattamente alla liquidità minima.'}</p>
+    <div class="pace" role="img" aria-label="Hai ${meno(C.liq, eur0)}, la liquidità minima è ${eur0(C.minima)}"><i class="${C.puoi >= 0 ? 'ok' : 'warn'}" style="width:${Math.max(0, C.liq)/mx*100}%"></i><b class="tick" style="left:${C.minima/mx*100}%"></b></div>
+    <div class="legend-row"><span>Liquidità minima ${eur0(C.minima)}</span><span>Oggi ${meno(C.liq, eur0)}</span></div>
+    ${C.stima != null ? `<p class="muted" style="margin-top:16px">Stima al 31 dicembre: ${C.stima > 0 ? `circa <b class="num">${eur0(C.stima)}</b> investibili` : C.stima < 0 ? `mancherebbero circa <b class="num">${eur0(-C.stima)}</b> alla minima` : 'pari alla minima'}, con le tue spese medie e le entrate del budget.</p>` : ''}
+    ${cambia}
+  </section>`;
+}
+function salvaMinima(nuovi){
+  _minima = {...(_minima || {}), ...nuovi}; const dati = {..._minima};
+  try { localStorage.setItem('liquiditaMinima', JSON.stringify(dati)); } catch(e) {}
+  _minimaScrive = _minimaScrive.then(() => scriviPatr('liquidita-minima.json', dati)).catch(() => toast('Salvata solo su questo dispositivo: OneDrive non risponde'));
+  render();
+}
+const setMinimaModo = v => contoInvestire().then(C => salvaMinima(v === 'fisso' ? {modo:'fisso', fisso: _minima && _minima.fisso != null ? _minima.fisso : C.minima || 0} : {modo:'formula'}));
+const setMinimaMesi = v => salvaMinima({modo:'formula', mesi:+v});
+function setMinimaFissa(el){ const v = parseFloat(String(el.value).replace(/[.\s€]/g, '').replace(',', '.')); if (isNaN(v) || v < 0) { toast('Scrivi una cifra, per esempio 7.300'); render(); return; } salvaMinima({modo:'fisso', fisso:Math.round(v)}); }
+function impostaMinima(C){
+  const conto = !C || C.minima == null ? '' : C.fisso ? `<p class="note" style="margin:0 8px 16px">Vale la cifra che hai scritto.${C.media ? ` Copre ${nf1.format(C.minima / C.media.v)} mesi delle tue spese medie, che sono ${eur0(C.media.v)} al mese.` : ''}</p>`
+    : `<div class="card"><p class="lead"><b class="num">${eur0(C.minima)}</b></p><p class="muted" style="margin-top:8px">${C.mesi} ${C.mesi === 1 ? 'mese' : 'mesi'} × ${eur0(C.media.v)} di spese medie, arrotondato alle centinaia.</p></div>
+    <p class="note">Le spese medie sono quelle degli ultimi ${C.media.n} mesi chiusi, senza investimenti e tolti i rimborsi. Il conto si aggiorna da solo ogni mese. Quello che supera questa cifra è investibile.</p>`;
+  return `<h2 class="gh">Liquidità minima</h2>
+  ${seg([['formula','Con la formula'],['fisso','Cifra fissa']], C && C.fisso ? 'fisso' : 'formula', 'setMinimaModo')}
+  ${C && C.fisso ? `<div class="list plain"><label class="row"><span>Tieni sempre almeno</span><input class="field" inputmode="numeric" value="${nf0.format(C.minima)}" onchange="setMinimaFissa(this)" aria-label="Liquidità minima in euro"></label></div>`
+    : `<p class="sublabel">Mesi di spese da coprire</p>${seg(['1','2','3','4','5','6'].map(n => [n, n]), String(C ? C.mesi : 3), 'setMinimaMesi')}`}
+  ${conto}`;
+}
+
 // ── PATRIMONIO: Moneyfarm letto ogni sera alle 20 da una routine di Claude nel cloud, solo in lettura (nessun ordine né trasferimento).
 // La routine scrive gli ultimi 31 giorni in Patrimonio/moneyfarm-ultimi.json, accanto al file Excel; l'app aggiunge i giorni nuovi
 // a Patrimonio/moneyfarm-storico.json (un valore a settimana fino al 20/11/2026, poi uno al giorno) e lo riscrive
@@ -2170,8 +2251,8 @@ function graficoPatrimonio(pt){
 }
 const segnoEur = n => (n >= 0 ? '+' : '−') + eur0(Math.abs(n));
 async function vPatrimonio(){
-  const X = await getPatrimonio(), titolo = '<h1 class="lt">Patrimonio</h1>';
-  if (!X) return titolo + `<div class="card"><p>Non trovo ancora i dati di Moneyfarm.</p><p class="note" style="margin:8px 0 0">Li scrive ogni sera alle 20 la lettura automatica di Claude, nella cartella Patrimonio accanto al file Excel.</p></div>`;
+  const [X, inv] = await Promise.all([getPatrimonio(), contoInvestire().then(schedaInvestire).catch(() => '')]), titolo = '<h1 class="lt">Patrimonio</h1>';
+  if (!X) return titolo + `<div class="card"><p>Non trovo ancora i dati di Moneyfarm.</p><p class="note" style="margin:8px 0 0">Li scrive ogni sera alle 20 la lettura automatica di Claude, nella cartella Patrimonio accanto al file Excel.</p></div>` + inv;
   const C = contiPatr(X), tot = C.reduce((t, c) => t + c.valore, 0), ver = C.reduce((t, c) => t + c.versato, 0), gu = tot - ver;
   const per = S.patrPer || 'anno', fine = serieTotalePatr(X, '').pop();
   const da = per === 'tutto' || !fine ? '' : (() => { const d = new Date(fine.d + 'T12:00:00Z'); d.setUTCFullYear(d.getUTCFullYear() - 1); return d.toISOString().slice(0, 10); })();
@@ -2186,6 +2267,7 @@ async function vPatrimonio(){
     ${graficoPatrimonio(pt)}
     ${ini && fine ? `<p class="note" style="margin:8px 0 0">${per === 'tutto' ? 'Dal primo versamento' : 'In un anno'} il valore è passato da ${eur0(ini.v)} a ${eur0(fine.v)}; i versamenti da ${eur0(ini.c)} a ${eur0(fine.c)}.</p>` : ''}
   </section>
+  ${inv}
   <h2 class="gh">Portafogli</h2>
   <div class="list">${C.map(riga).join('')}</div>
   <p class="note">${vecchio ? `<b class="warn">Ultima lettura il ${giornoBreve(X.aggiornato)}: quella automatica delle 20 non è arrivata.</b> ` : X.aggiornato ? `Letto da Moneyfarm il ${giornoBreve(X.aggiornato)}. ` : ''}Il guadagno è il valore meno il versato, non un rendimento annuo. Solo lettura: dall'app non parte nessun ordine né trasferimento.</p>`;
@@ -3751,11 +3833,12 @@ async function salvaBolletta(){
 
 // ── IMPOSTAZIONI ──────────────────────────────────────────────
 async function vImpost(){
-  const cfg = getConfig() || {}, acc = msalInstance.getActiveAccount();
+  const cfg = getConfig() || {}, acc = msalInstance.getActiveAccount(), inv = await contoInvestire().catch(() => null);
   return `<h1 class="lt">Impostazioni</h1>
   <h2 class="gh" style="margin-top:0">Aspetto</h2>
   ${seg([['auto','Automatico'],['light','Chiaro'],['dark','Scuro']], S.theme, 'setTheme')}
   ${elencoAnni().length > 1 ? `<h2 class="gh">Anno</h2>${seg(elencoAnni().map(y => [y, y]), String(annoFile()), 'cambiaAnno')}<p class="note" style="margin:0 8px 16px">Ogni anno ha il suo file Excel: scegli quale guardare in tutta l'app.</p>` : ''}
+  ${impostaMinima(inv)}
   <h2 class="gh">File Excel</h2>
   <div class="list plain">
     <div class="row"><span class="row-main"><span class="row-title">Percorso su OneDrive</span><span class="row-sub" style="word-break:break-all">${esc(cfg.filePath||'')}</span></span></div>
@@ -4046,6 +4129,7 @@ function applyUpdate() {
   if (_swRegistration && _swRegistration.waiting) _swRegistration.waiting.postMessage({ type: 'SKIP_WAITING' });
 }
 async function refreshData() {
+  try { Object.keys(localStorage).filter(k => k.startsWith('spesePrima_')).forEach(k => localStorage.removeItem(k)); } catch(e) {}
   const btn = $('#btnRefresh');
   if (btn) btn.classList.add('spin');
   invalidaTutto();
